@@ -29,7 +29,15 @@ static uint8_t currentPenToolType;
 #define MAX_INPUT_PACKET_SIZE 128
 #define INPUT_STREAM_TIMEOUT_SEC 10
 
+// Base queue capacity shared by all input events.
 #define MAX_QUEUED_INPUT_PACKETS 150
+
+// Extra slots reserved for state transitions (key/button releases, touch and
+// pen up/cancel, text, and rare controller events).  High-rate motion,
+// scroll, and controller telemetry are capped at the base bound so a burst
+// cannot push a release out of the queue while the send thread is blocked.
+#define INPUT_QUEUE_STATE_RESERVE 64
+#define MAX_QUEUED_INPUT_EVENTS (MAX_QUEUED_INPUT_PACKETS + INPUT_QUEUE_STATE_RESERVE)
 
 #define PAYLOAD_SIZE(x) BE32((x)->packet.header.size)
 #define PACKET_SIZE(x) (PAYLOAD_SIZE(x) + sizeof(uint32_t))
@@ -94,9 +102,10 @@ int initializeInputStream(void) {
     memcpy(currentAesIv, StreamConfig.remoteInputAesIv, sizeof(currentAesIv));
 
     // Set a high maximum queue size limit to ensure input isn't dropped
-    // while the input send thread is blocked for short periods.
-    LbqInitializeLinkedBlockingQueue(&packetQueue, MAX_QUEUED_INPUT_PACKETS);
-    LbqInitializeLinkedBlockingQueue(&packetHolderFreeList, MAX_QUEUED_INPUT_PACKETS);
+    // while the input send thread is blocked for short periods.  The last
+    // INPUT_QUEUE_STATE_RESERVE slots are reserved for state transitions.
+    LbqInitializeLinkedBlockingQueue(&packetQueue, MAX_QUEUED_INPUT_EVENTS);
+    LbqInitializeLinkedBlockingQueue(&packetHolderFreeList, MAX_QUEUED_INPUT_EVENTS);
 
     cryptoContext = PltCreateCryptoContext(0);
     encryptedControlStream = APP_VERSION_AT_LEAST(7, 1, 431);
@@ -233,6 +242,19 @@ static PPACKET_HOLDER allocatePacketHolder(int extraLength) {
         return malloc(sizeof(*holder));
     }
 }
+
+// Offer an input packet to the send queue.  Non-state events are limited to
+// the base capacity, leaving the reserve for key/button/touch/pen releases
+// that must not be lost when the send thread is blocked.
+static int offerInputPacket(PPACKET_HOLDER holder, bool allowStateReserve) {
+    if (!allowStateReserve &&
+            LbqGetItemCount(&packetQueue) >= MAX_QUEUED_INPUT_PACKETS) {
+        return LBQ_BOUND_EXCEEDED;
+    }
+
+    return LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+}
+
 
 static bool sendInputPacket(PPACKET_HOLDER holder, bool moreData) {
     SOCK_RET err;
@@ -676,7 +698,7 @@ static int sendEnableHaptics(void) {
     holder->packet.haptics.header.magic = LE32(ENABLE_HAPTICS_MAGIC);
     holder->packet.haptics.enable = LE16(1);
 
-    err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+    err = offerInputPacket(holder, true);
     if (err != LBQ_SUCCESS) {
         LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
         Limelog("Input queue reached maximum size limit\n");
@@ -800,7 +822,7 @@ int LiSendMouseMoveEvent(short deltaX, short deltaY) {
     PltUnlockMutex(&batchedInputMutex);
 
     if (enqueueHolder) {
-        err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+        err = offerInputPacket(holder, false);
         if (err != LBQ_SUCCESS) {
             LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
             Limelog("Input queue reached maximum size limit\n");
@@ -875,7 +897,7 @@ int LiSendMousePositionEvent(short x, short y, short referenceWidth, short refer
     PltUnlockMutex(&batchedInputMutex);
 
     if (enqueueHolder) {
-        err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+        err = offerInputPacket(holder, false);
         if (err != LBQ_SUCCESS) {
             LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
             Limelog("Input queue reached maximum size limit\n");
@@ -946,7 +968,7 @@ int LiSendMouseButtonEvent(char action, int button) {
     currentQueuedAbsoluteMousePacket = NULL;
     PltUnlockMutex(&batchedInputMutex);
 
-    err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+    err = offerInputPacket(holder, true);
     if (err != LBQ_SUCCESS) {
         LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
         Limelog("Input queue reached maximum size limit\n");
@@ -1027,7 +1049,7 @@ int LiSendKeyboardEvent2(short keyCode, char keyAction, char modifiers, char fla
     holder->packet.keyboard.modifiers = modifiers;
     holder->packet.keyboard.zero2 = 0;
 
-    err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+    err = offerInputPacket(holder, true);
     if (err != LBQ_SUCCESS) {
         LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
         Limelog("Input queue reached maximum size limit\n");
@@ -1062,7 +1084,7 @@ int LiSendUtf8TextEvent(const char *text, unsigned int length) {
     holder->packet.unicode.header.magic = LE32(UTF8_TEXT_EVENT_MAGIC);
     memcpy(holder->packet.unicode.text, text, length);
 
-    err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+    err = offerInputPacket(holder, true);
     if (err != LBQ_SUCCESS) {
         LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
         Limelog("Input queue reached maximum size limit\n");
@@ -1231,7 +1253,7 @@ static int sendControllerEventInternal(uint8_t controllerNumber, uint16_t active
 
     if (enqueueHolder) {
         // Enqueue the new packet holder
-        err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+        err = offerInputPacket(holder, false);
         if (err != LBQ_SUCCESS) {
             LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
             Limelog("Input queue reached maximum size limit\n");
@@ -1322,7 +1344,7 @@ int LiSendHighResScrollEvent(short scrollAmount) {
             holder->packet.scroll.scrollAmt2 = holder->packet.scroll.scrollAmt1;
             holder->packet.scroll.zero3 = 0;
 
-            err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+            err = offerInputPacket(holder, false);
             if (err != LBQ_SUCCESS) {
                 LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
                 Limelog("Input queue reached maximum size limit\n");
@@ -1355,7 +1377,7 @@ int LiSendHighResScrollEvent(short scrollAmount) {
         holder->packet.scroll.scrollAmt2 = holder->packet.scroll.scrollAmt1;
         holder->packet.scroll.zero3 = 0;
 
-        err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+        err = offerInputPacket(holder, false);
         if (err != LBQ_SUCCESS) {
             LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
             Limelog("Input queue reached maximum size limit\n");
@@ -1401,7 +1423,7 @@ int LiSendHighResHScrollEvent(short scrollAmount) {
     holder->packet.hscroll.header.magic = LE32(SS_HSCROLL_MAGIC);
     holder->packet.hscroll.scrollAmount = BE16(scrollAmount);
 
-    err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+    err = offerInputPacket(holder, false);
     if (err != LBQ_SUCCESS) {
         LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
         Limelog("Input queue reached maximum size limit\n");
@@ -1452,7 +1474,7 @@ int LiSendTouchEvent(uint8_t eventType, uint32_t pointerId, float x, float y, fl
     floatToNetfloat(contactAreaMajor, holder->packet.touch.contactAreaMajor);
     floatToNetfloat(contactAreaMinor, holder->packet.touch.contactAreaMinor);
 
-    err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+    err = offerInputPacket(holder, (holder->enetPacketFlags & ENET_PACKET_FLAG_RELIABLE) != 0);
     if (err != LBQ_SUCCESS) {
         LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
         Limelog("Input queue reached maximum size limit\n");
@@ -1508,7 +1530,7 @@ int LiSendPenEvent(uint8_t eventType, uint8_t toolType, uint8_t penButtons,
     floatToNetfloat(contactAreaMajor, holder->packet.pen.contactAreaMajor);
     floatToNetfloat(contactAreaMinor, holder->packet.pen.contactAreaMinor);
 
-    err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+    err = offerInputPacket(holder, (holder->enetPacketFlags & ENET_PACKET_FLAG_RELIABLE) != 0);
     if (err != LBQ_SUCCESS) {
         LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
         Limelog("Input queue reached maximum size limit\n");
@@ -1553,7 +1575,7 @@ int LiSendControllerArrivalEvent(uint8_t controllerNumber, uint16_t activeGamepa
         holder->packet.controllerArrival.capabilities = LE16(capabilities);
         holder->packet.controllerArrival.supportedButtonFlags = LE32(supportedButtonFlags);
 
-        err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+        err = offerInputPacket(holder, true);
         if (err != LBQ_SUCCESS) {
             LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
             Limelog("Input queue reached maximum size limit\n");
@@ -1605,7 +1627,7 @@ int LiSendControllerTouchEvent2(uint8_t controllerNumber, uint8_t eventType, uin
     floatToNetfloat(y, holder->packet.controllerTouch.y);
     floatToNetfloat(pressure, holder->packet.controllerTouch.pressure);
 
-    err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+    err = offerInputPacket(holder, (holder->enetPacketFlags & ENET_PACKET_FLAG_RELIABLE) != 0);
     if (err != LBQ_SUCCESS) {
         LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
         Limelog("Input queue reached maximum size limit\n");
@@ -1672,7 +1694,7 @@ int LiSendControllerMotionEvent(uint8_t controllerNumber, uint8_t motionType, fl
 
         // Remaining fields are set in the input thread based on the latest currentGamepadSensorState values
 
-        err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+        err = offerInputPacket(holder, false);
         if (err != LBQ_SUCCESS) {
             LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
             Limelog("Input queue reached maximum size limit\n");
@@ -1723,7 +1745,7 @@ int LiSendControllerBatteryEvent(uint8_t controllerNumber, uint8_t batteryState,
     holder->packet.controllerBattery.batteryPercentage = batteryPercentage;
     memset(holder->packet.controllerBattery.zero, 0, sizeof(holder->packet.controllerBattery.zero));
 
-    err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+    err = offerInputPacket(holder, true);
     if (err != LBQ_SUCCESS) {
         LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
         Limelog("Input queue reached maximum size limit\n");
