@@ -90,6 +90,7 @@ typedef struct _PACKET_HOLDER {
 
 static PLT_MUTEX batchedInputMutex;
 static PPACKET_HOLDER currentQueuedControllerPacket[MAX_GAMEPADS];
+static atomic_uint_least32_t lastControllerButtonFlags[MAX_GAMEPADS];
 static PPACKET_HOLDER currentQueuedRelativeMousePacket;
 static PPACKET_HOLDER currentQueuedAbsoluteMousePacket;
 static struct {
@@ -106,6 +107,11 @@ int initializeInputStream(void) {
     // INPUT_QUEUE_STATE_RESERVE slots are reserved for state transitions.
     LbqInitializeLinkedBlockingQueue(&packetQueue, MAX_QUEUED_INPUT_EVENTS);
     LbqInitializeLinkedBlockingQueue(&packetHolderFreeList, MAX_QUEUED_INPUT_EVENTS);
+
+    memset(currentQueuedControllerPacket, 0, sizeof(currentQueuedControllerPacket));
+    for (int i = 0; i < MAX_GAMEPADS; i++) {
+        atomic_init(&lastControllerButtonFlags[i], 0);
+    }
 
     cryptoContext = PltCreateCryptoContext(0);
     encryptedControlStream = APP_VERSION_AT_LEAST(7, 1, 431);
@@ -1101,6 +1107,8 @@ static int sendControllerEventInternal(uint8_t controllerNumber, uint16_t active
     PPACKET_HOLDER holder;
     int err;
     bool enqueueHolder = false;
+    bool stateChanged;
+    uint32_t normalizedButtonFlags;
 
     if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
         return -2;
@@ -1135,6 +1143,12 @@ static int sendControllerEventInternal(uint8_t controllerNumber, uint16_t active
         // Sunshine supports up to 16 (max number of bits in activeGamepadMask)
         controllerNumber %= MAX_GAMEPADS;
     }
+
+    // Button changes are state transitions and must survive a motion burst;
+    // axis/trigger telemetry remains capped at the base queue bound.
+    normalizedButtonFlags = (uint32_t) buttonFlags;
+    stateChanged = normalizedButtonFlags != atomic_load_explicit(
+            &lastControllerButtonFlags[controllerNumber], memory_order_relaxed);
 
     // The batched input mutex protects against the enqueued packet being processed
     // and freed from underneath us when we're trying to update it.
@@ -1252,8 +1266,11 @@ static int sendControllerEventInternal(uint8_t controllerNumber, uint16_t active
     PltUnlockMutex(&batchedInputMutex);
 
     if (enqueueHolder) {
-        // Enqueue the new packet holder
-        err = offerInputPacket(holder, false);
+        // Enqueue the new packet holder.  A button transition may use the
+        // state reserve so a motion flood cannot leave the host with a stuck
+        // button.  Only advance the remembered state after a successful
+        // enqueue, so a dropped transition is retried on the next event.
+        err = offerInputPacket(holder, stateChanged);
         if (err != LBQ_SUCCESS) {
             LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
             Limelog("Input queue reached maximum size limit\n");
@@ -1266,10 +1283,16 @@ static int sendControllerEventInternal(uint8_t controllerNumber, uint16_t active
 
             freePacketHolder(holder);
         }
+        else {
+            atomic_store_explicit(&lastControllerButtonFlags[controllerNumber],
+                                  normalizedButtonFlags, memory_order_relaxed);
+        }
     }
     else {
         // The packet holder we updated was already enqueued
         err = 0;
+        atomic_store_explicit(&lastControllerButtonFlags[controllerNumber],
+                              normalizedButtonFlags, memory_order_relaxed);
     }
 
     return err;
