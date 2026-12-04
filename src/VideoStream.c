@@ -18,7 +18,7 @@ static PLT_THREAD decoderThread;
 
 static atomic_bool receivedDataFromPeer; // Read by stopVideoStream()
 static uint64_t firstDataTimeMs;
-static bool receivedFullFrame;
+static atomic_bool receivedFullFrame;
 
 // We can't request an IDR frame until the depacketizer knows
 // that a packet was lost. This timeout bounds the time that
@@ -41,7 +41,7 @@ void initializeVideoStream(void) {
     decryptionCtx = PltCreateCryptoContext(0);
     atomic_store_explicit(&receivedDataFromPeer, false, memory_order_relaxed);
     firstDataTimeMs = 0;
-    receivedFullFrame = false;
+    atomic_store_explicit(&receivedFullFrame, false, memory_order_relaxed);
 }
 
 // Clean up the video stream
@@ -168,7 +168,7 @@ static void VideoReceiveThreadProc(void* context) {
         }
 
 #ifndef LC_FUZZING
-        if (!receivedFullFrame) {
+        if (!atomic_load_explicit(&receivedFullFrame, memory_order_relaxed)) {
             if (PltGetMillis() - firstDataTimeMs >= FIRST_FRAME_TIMEOUT_SEC * 1000) {
                 Limelog("Terminating connection due to lack of a successful video frame\n");
                 ListenerCallbacks.connectionTerminated(ML_ERROR_NO_VIDEO_FRAME);
@@ -248,7 +248,7 @@ static void VideoReceiveThreadProc(void* context) {
 
 void notifyKeyFrameReceived(void) {
     // Remember that we got a full frame successfully
-    receivedFullFrame = true;
+    atomic_store_explicit(&receivedFullFrame, true, memory_order_relaxed);
 }
 
 // Decoder thread proc
