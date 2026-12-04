@@ -255,7 +255,12 @@ static void AudioReceiveThreadProc(void* context) {
     int waitingForAudioMs;
 
     packet = NULL;
-    packetsToDrop = 500 / AudioPacketDuration;
+
+    // Old GFE versions can accumulate up to 500 ms of audio before our
+    // receive thread is ready.  Sunshine sends audio in real time, so the
+    // fixed drop would create an unnecessary startup mute.  Keep the
+    // workaround for GFE and start Sunshine audio immediately.
+    packetsToDrop = IS_SUNSHINE() ? 0 : (500 / AudioPacketDuration);
 
     if (setNonFatalRecvTimeoutMs(rtpSocket, UDP_RECV_POLL_TIMEOUT_MS) < 0) {
         // SO_RCVTIMEO failed, so use select() to wait
