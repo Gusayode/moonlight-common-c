@@ -234,7 +234,9 @@ static PRTPA_FEC_BLOCK getFecBlockForRtpPacket(PRTP_AUDIO_QUEUE queue, PRTP_PACK
         // This is a data packet, so we will need to synthesize an FEC header
         fecBlockPayloadType = packet->packetType;
         fecBlockBaseSeqNum = (packet->sequenceNumber / RTPA_DATA_SHARDS) * RTPA_DATA_SHARDS;
-        fecBlockBaseTs = packet->timestamp - ((packet->sequenceNumber - fecBlockBaseSeqNum) * AudioPacketDuration);
+        fecBlockBaseTs = packet->timestamp -
+                ((packet->sequenceNumber - fecBlockBaseSeqNum) *
+                 RtpaGetTimestampIncrement(AudioPacketDuration));
         fecBlockSsrc = packet->ssrc;
 
         blockSize = length - sizeof(RTP_PACKET);
@@ -458,7 +460,8 @@ static bool completeFecBlock(PRTP_AUDIO_QUEUE queue, PRTPA_FEC_BLOCK block) {
             block->dataPackets[i]->header = 0x80; // RTPv2
             block->dataPackets[i]->packetType = block->fecHeader.payloadType;
             block->dataPackets[i]->sequenceNumber = block->fecHeader.baseSequenceNumber + i;
-            block->dataPackets[i]->timestamp = block->fecHeader.baseTimestamp + (i * AudioPacketDuration);
+            block->dataPackets[i]->timestamp = block->fecHeader.baseTimestamp +
+                    (i * RtpaGetTimestampIncrement(AudioPacketDuration));
             block->dataPackets[i]->ssrc = block->fecHeader.ssrc;
 
             block->marks[i] = 0;

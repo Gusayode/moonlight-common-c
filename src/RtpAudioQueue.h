@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AudioRtpTimestamp.h"
 #include "Video.h"
 
 #include <stdatomic.h>
