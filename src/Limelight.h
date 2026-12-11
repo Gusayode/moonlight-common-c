@@ -915,6 +915,7 @@ typedef struct _RTP_VIDEO_STATS {
     uint32_t packetCountOOS;           // out-of-sequence packets
     uint32_t packetCountInvalid;       // corrupted packets, etc
     uint32_t packetCountFecInvalid;    // invalid FEC packet
+    uint32_t framesReceived;           // total complete video frames reassembled
 } RTP_VIDEO_STATS, *PRTP_VIDEO_STATS;
 
 void LiGetRTPVideoStats(PRTP_VIDEO_STATS stats);

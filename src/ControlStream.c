@@ -111,6 +111,7 @@ static PLT_THREAD controlReceiveThread;
 static PLT_THREAD asyncCallbackThread;
 static uint32_t lastGoodFrame;
 static uint32_t lastSeenFrame;
+static atomic_uint framesReceivedCounter;
 static bool stopping;
 static bool disconnectPending;
 static bool encryptedControlStream;
@@ -366,6 +367,7 @@ int initializeControlStream(void) {
 
     lastGoodFrame = 0;
     lastSeenFrame = 0;
+    atomic_store_explicit(&framesReceivedCounter, 0, memory_order_relaxed);
     disconnectPending = false;
     intervalGoodFrameCount = 0;
     intervalTotalFrameCount = 0;
@@ -458,6 +460,7 @@ void connectionDetectedFrameLoss(uint32_t startFrame, uint32_t endFrame) {
 void connectionReceivedCompleteFrame(uint32_t frameIndex, bool frameIsLTR) {
     lastGoodFrame = frameIndex;
     intervalGoodFrameCount++;
+    atomic_fetch_add_explicit(&framesReceivedCounter, 1, memory_order_relaxed);
 
     if (frameIsLTR && IS_SUNSHINE() && isReferenceFrameInvalidationEnabled()) {
         // Queue LTR frame ACK control message
@@ -481,6 +484,10 @@ void connectionReceivedCompleteFrame(uint32_t frameIndex, bool frameIsLTR) {
             }
         }
     }
+}
+
+uint32_t ControlGetFramesReceivedCount(void) {
+    return atomic_load_explicit(&framesReceivedCounter, memory_order_relaxed);
 }
 
 void connectionSendFrameFecStatus(PSS_FRAME_FEC_STATUS fecStatus) {

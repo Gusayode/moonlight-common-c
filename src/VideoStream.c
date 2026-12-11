@@ -418,4 +418,7 @@ int startVideoStream(void* rendererContext, int drFlags) {
 
 void LiGetRTPVideoStats(PRTP_VIDEO_STATS stats) {
     RtpvGetStats(&rtpQueue, stats);
+    if (stats != NULL) {
+        stats->framesReceived = ControlGetFramesReceivedCount();
+    }
 }
